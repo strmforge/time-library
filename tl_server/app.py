@@ -34,6 +34,8 @@ from .doctor import Doctor
 from .projects import Projects
 from .ledger import Ledger
 from .errors import ApiError
+from .brief import Brief
+from .files import Files
 from .local_model import LocalModel
 from .model_registry import ModelRegistry
 from .recall import Recall
@@ -98,7 +100,7 @@ def _agents_report(handler: "Handler", _match, body, who) -> dict[str, Any]:
 
 
 def _heartbeat(handler: "Handler", _match, body, who) -> dict[str, Any]:
-    handler.store.heartbeat(who["device_id"], body.get("client_version"), body.get("backlog"))
+    handler.store.heartbeat(who["device_id"], body.get("client_version"), body.get("backlog"), body.get("paused", False), body.get("name"))
     reply: dict[str, Any] = {"ok": True}
     if client_package.available():
         # Clients installed from this server's package follow the version it hands out.
@@ -186,7 +188,7 @@ def _admin_overview(handler: "Handler", _match, _body, _who) -> dict[str, Any]:
         since = float(raw)
     except ValueError:
         raise ApiError(400, "invalid_field", "since must be a timestamp") from None
-    return handler.store.overview(since)
+    return handler.store.overview(since) | {"night": handler.server.brief.get()}  # type: ignore[attr-defined]
 
 
 def _admin_pairing(handler: "Handler", _match, _body, _who) -> dict[str, Any]:
@@ -451,7 +453,8 @@ def _memories_list(handler: "Handler", _match, _body, _who) -> dict[str, Any]:
     handler.server.recall.flush()  # type: ignore[attr-defined]  # show loans up to this moment
     first = lambda name, default="": handler.query.get(name, [default])[0]  # noqa: E731
     limit = first("limit", "100")
-    return handler.distiller.list_memories(first("query"), first("status"), int(limit) if limit.isdigit() else 100, first("shelf"), first("project"))
+    return handler.distiller.list_memories(first("query"), first("status"), int(limit) if limit.isdigit() else 100, first("shelf"), first("project"),
+                                           device=first("device"), agent=first("agent"), since=first("since"), until=first("until"))
 
 
 def _memory_detail(handler: "Handler", match, _body, _who) -> dict[str, Any]:
@@ -907,6 +910,8 @@ def create_server(data_dir: str, host: str, port: int) -> ThreadingHTTPServer:
     httpd.continuity = Continuity(store, httpd.projects, httpd.distiller, httpd.whiteboard)  # type: ignore[attr-defined]
     httpd.projects.continuity = httpd.continuity  # type: ignore[attr-defined]
     httpd.words = WordIndex(store, data_dir, httpd.projects)  # type: ignore[attr-defined]
+    httpd.files = Files(data_dir)  # type: ignore[attr-defined]
+    httpd.brief = Brief(store)  # type: ignore[attr-defined]
     httpd.login_limiter = LoginLimiter()  # type: ignore[attr-defined]
     httpd.restart_requested = threading.Event()  # type: ignore[attr-defined]
     httpd.updater = Updater(Path(data_dir), lambda: _restart_soon(httpd))  # type: ignore[attr-defined]

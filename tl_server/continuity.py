@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .errors import ApiError
-from .model_client import ModelError
+from .model_client import ModelError, reply_object
 from .recall import _clip
 from .store import Store, normalize_folder, surface_label
 from .voiceprint import own_part, relayed
@@ -400,11 +400,7 @@ class Continuity:
 
 def _checked(text: str, turns: dict[int, str]) -> dict[str, list[dict[str, Any]]]:
     """Only lines whose quoted words are really in the turn they name."""
-    start, end = text.find("{"), text.rfind("}")
-    try:
-        said = json.loads(text[start : end + 1]) if 0 <= start < end else {}
-    except ValueError:
-        said = {}
+    said = reply_object(text) or {}
     note: dict[str, list[dict[str, Any]]] = {}
     for field, _, most in FIELDS:
         value = said.get(field) if isinstance(said, dict) else None

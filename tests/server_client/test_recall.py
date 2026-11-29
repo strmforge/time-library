@@ -17,7 +17,9 @@ import tl_client.__main__ as cli
 from tl_client.recall import McpServer, preflight
 from tl_client.state import State
 from tl_server import recall as recall_module
+from tl_server import store as store_module
 from tl_server.app import create_server
+from tl_server.errors import ApiError
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -409,7 +411,7 @@ def test_a_prompt_hook_is_believed_only_when_it_is_seen_at_work(world):
         return next(a for d in devices for a in d["agents"] if a["name"] == "Claude Code")["preflight"]
 
     now = time.time()
-    prompt("我们之前定的番茄方案是什么", now - 100 * 86400)  # an upload catching up: not asked just now
+    prompt("我们之前定的发布方案是什么", now - 100 * 86400)  # an upload catching up: not asked just now
     prompt("导入的历史里的一句提问内容", now, origin="import")
     prompt("继续", now - 5)  # too short to be looked up before an answer
     assert (seen()["quiet"], seen()["last_at"]) == (0, None)
@@ -435,3 +437,27 @@ def test_a_prompt_hook_is_believed_only_when_it_is_seen_at_work(world):
     # A server's own look-ups are not an agent's: nothing is noted.
     world.httpd.recall.recall("服务端", lend=False, device_id=1, agent="Claude Code")
     assert seen()["calls"] == 2
+
+
+def test_a_server_that_just_started_says_so_and_keeps_no_prompt_waiting(world, monkeypatch):
+    recall = world.httpd.recall
+    recall._warmed.wait(10)
+    monkeypatch.setattr(recall_module, "WARM_WAIT", 0.05)
+    monkeypatch.setattr(recall_module, "WARM_WAIT_PREFLIGHT", 0.05)
+    recall._index, recall._warmed = None, threading.Event()  # still reading the memories in
+    assert recall.recall("服务端装在哪里,怎么部署的?", mode="preflight") == {"memories": [], "mode": "preflight"}
+    with pytest.raises(ApiError) as early:
+        recall.recall("服务端装在哪里")
+    assert (early.value.status, early.value.code) == (503, "warming_up") and "刚启动" in early.value.message
+    recall._warmed.set()
+    assert "memories" in recall.recall("服务端装在哪里")
+
+
+def test_the_database_is_read_ahead_only_when_memory_allows(world, monkeypatch):
+    store = world.httpd.store
+    monkeypatch.setattr(store_module, "_memory_available", lambda: 0)
+    assert store.read_ahead() is False
+    monkeypatch.setattr(store_module, "_memory_available", lambda: 10)
+    assert store.read_ahead() is False  # a small machine: not at the cost of everything else in memory
+    monkeypatch.setattr(store_module, "_memory_available", lambda: 1 << 34)
+    assert store.read_ahead() is True

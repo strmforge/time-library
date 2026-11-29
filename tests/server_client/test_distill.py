@@ -131,7 +131,7 @@ def test_the_prompt_numbers_the_turns_and_carries_the_instructions(lab):
     lab.fake.replies.append(reply())
     lab.run()
     sent = [entry[3] for entry in lab.fake.seen if entry[0] == "POST" and "对话:" in str(entry[3].get("input", ""))][0]
-    assert sent["input"] == f"对话:\n\n[1] 用户: {NAS}\n\n[2] 助手: 好的"
+    assert sent["input"] == f"对话:\n\n[1] 用户: {NAS}\n\n[2] 助手: 好的\n\n{distill.PROMPT_END}"
     assert "逐字复制" in sent["instructions"] and "只输出 JSON" in sent["instructions"]
 
 
@@ -148,7 +148,7 @@ def test_dialogue_is_never_distilled_twice_and_new_turns_continue_from_where_it_
     lab.say("s1", ("user", FREE))
     lab.fake.replies.append(reply(memory("模型自由搭配", (1, "我可以自由搭配"))))
     status = lab.run()
-    assert lab.prompts()[-1] == f"对话:\n\n[1] 用户: {FREE}"  # only the new turn was sent
+    assert lab.prompts()[-1] == f"对话:\n\n[1] 用户: {FREE}\n\n{distill.PROMPT_END}"  # only the new turn was sent
     assert status["memories"]["active"] == 2
 
 
@@ -186,6 +186,32 @@ def test_a_conversation_the_model_will_not_answer_properly_is_skipped_and_the_re
     lab.fake.replies.append(reply(memory("服务端在 NAS 上", (1, "服务端放在 NAS"))))
     status = lab.run()
     assert status["runs"][0]["status"] == "done" and status["pending"]["segments"] == 0 and status["memories"]["active"] == 2
+
+
+def test_a_conversation_left_over_is_tried_again_by_itself_and_one_that_never_works_is_set_aside(lab, monkeypatch):
+    """The model took a request in the dialogue as meant for itself ("I'll check the branch first...") and the round
+    ended with that conversation left over. Nobody has to start it again; after three rounds the stretch is left out."""
+    monkeypatch.setattr(distill, "NIGHTLY_HOUR", -1)
+    lab.assign(lab.source())
+    lab.say("s1", ("user", "全力把脏树先收干净,继续施工"), ("assistant", "好,我先核对当前分支"))
+    lab.say("s1", ("user", NAS))
+    acting = "我会先核对当前分支和暂存区,再继续提交。"
+    lab.fake.replies += [acting, acting]
+    status = lab.run()
+    assert (status["runs"][0]["status"], status["runs"][0]["skipped"]) == ("done", 1)
+    assert "不是对你说的" in lab.prompts()[0] and "接着做了对话里的事" in lab.prompts()[1]
+
+    assert lab.distiller.tick() == ""  # not at once
+    monkeypatch.setattr(distill, "RESUME_AFTER_SECONDS", 0)
+    for _ in range(2):  # the second and third round
+        lab.fake.replies += [acting, acting]
+        assert lab.distiller.tick() == "resume"
+        lab.distiller.wait()
+    status = lab.call("GET", "/api/v1/admin/distill")[1]
+    last = status["runs"][0]
+    assert (last["trigger"], last["skipped"], last["set_aside"]) == ("resume", 0, 1)  # the rest went on in the same round
+    assert status["pending"]["segments"] == 0 and status["memories"]["active"] == 0
+    assert lab.distiller.tick() == ""  # nothing left: no more rounds
 
 
 def test_when_the_main_model_is_out_of_balance_the_backup_takes_over(lab):
@@ -279,7 +305,7 @@ def test_duplicates_already_stored_are_folded_when_the_server_starts(lab):
         ).lastrowid
         db.execute("INSERT INTO memory_evidence(memory_id, segment_id, quote) VALUES(?, ?, '服务端放在 NAS 的飞牛 Docker 应用层')", (other, first_segment))
 
-    folded = lab.distiller.merge_duplicates()  # what runs when the server starts
+    folded = lab.distiller.merge_duplicates()
     assert [removed for _, removed in folded] == [twin]
     listing = {m["statement"]: m for m in lab.call("GET", "/api/v1/admin/memories")[1]["memories"]}
     assert set(listing) == {"忆凡尘服务端部署在 NAS 的飞牛 Docker 应用层", "模型按任务自由搭配", "升级时不能被飞牛抹掉"}
@@ -707,7 +733,7 @@ def test_a_memory_folded_into_another_brings_its_restatements_along(lab):
         assert {row[0] for row in db.execute("SELECT kept_id FROM memory_folds")} == {x}
         # The same words from other conversations were not piled onto the memory that stays.
         assert db.execute("SELECT COUNT(*) FROM memory_evidence WHERE memory_id = ?", (x,)).fetchone()[0] == 1
-        # A chain left by an earlier version is straightened when the server starts.
+        # A chain left by an earlier version is straightened (once, at night).
         db.execute("UPDATE memories SET folded_into = ? WHERE id = ?", (y, z))
         assert lab.distiller._settle_folds(db) == 1
         assert db.execute("SELECT folded_into FROM memories WHERE id = ?", (z,)).fetchone()[0] == x
@@ -830,3 +856,38 @@ def test_a_large_library_answers_from_the_index_in_hand_while_a_fresh_one_is_bui
     # The rebuild read and split only the new memory: the others' words were kept.
     words = lab.server.recall._words
     assert len(words) == 2 and all(isinstance(counts, recall_module.Counter) for _, counts in words.values())
+
+
+def test_what_earlier_versions_left_is_set_right_once_at_night(lab):
+    lab.say("s1", ("user", "服务端放在 NAS 的飞牛 Docker 应用层,不要装进系统底层"))
+    store = lab.distiller._store
+    with store._tx() as db:
+        agent_id = db.execute("SELECT id FROM agents LIMIT 1").fetchone()[0]
+        segment = db.execute("SELECT MIN(id) FROM segments").fetchone()[0]
+        for name in ("甲", "乙"):
+            memory_id = db.execute("INSERT INTO memories(fingerprint, statement, kind, agent_id, session_id, created_at) VALUES(?, '服务端装在 NAS 的 Docker 应用层', 'decision', ?, 's1', 0)",
+                                   (name, agent_id)).lastrowid
+            db.execute("INSERT INTO memory_evidence(memory_id, segment_id, quote) VALUES(?, ?, '服务端放在 NAS 的飞牛 Docker 应用层')", (memory_id, segment))
+    assert lab.distiller.tidy_once() is True
+    assert store._db.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 1
+    assert lab.distiller.tidy_once() is False  # not again
+
+
+def test_a_reply_whose_quotes_hold_code_blocks_is_read_whole():
+    """Quotes copied from dialogue can hold Markdown code blocks; one of them was taken for the whole reply."""
+    quoted = {"memories": [{"statement": "测试机的远端用户名是 user01", "kind": "fact",
+                            "evidence": [{"n": 9, "quote": "远端用户名仍然是:\n\n```text\nuser01\n```"}]}]}
+    text = json.dumps(quoted, ensure_ascii=False)
+    assert distill.parse_reply("  " + text)[0]["statement"] == "测试机的远端用户名是 user01"
+    assert distill.parse_reply("```json\n" + text + "\n```")[0]["kind"] == "fact"
+    assert distill.parse_reply(text + "\n\n以上是整理结果。")[0]["evidence"][0]["n"] == 9
+    with pytest.raises(ValueError):
+        distill.parse_reply("我会先核对当前分支,再继续提交。")
+    with pytest.raises(ValueError):
+        distill.parse_reply('{"status": "blocked", "message": "没有工作区访问"}')
+    from tl_server import answer, continuity, doctor, evolution
+
+    assert answer._parse("```json\n" + text + "\n```")["memories"][0]["kind"] == "fact"
+    assert doctor._json_list('{"verdicts":[{"n":1,"v":"right","why":"```x```"}]}', "verdicts")[1]["v"] == "right"
+    assert evolution._json_reply(text, "memories")["memories"]
+    assert continuity._checked('前言 {"goal": {"text": "收尾", "quote": "```y```", "n": 1}}', {1: "```y```"}) is not None

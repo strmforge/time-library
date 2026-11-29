@@ -18,14 +18,13 @@ from __future__ import annotations
 import json
 import logging
 import random
-import re
 import threading
 import time
 from typing import Any
 
 from .voiceprint import USER_VOICE_SQL
 from .errors import ApiError
-from .model_client import ModelError
+from .model_client import ModelError, reply_object
 from .recall import speaks_for_user
 
 log = logging.getLogger("tl_server.doctor")
@@ -86,17 +85,7 @@ JUDGE_SYSTEM = """判断每个回答是否答对了问题。每组给了问题�
 
 
 def _json_list(text: str, key: str) -> dict[int, Any]:
-    cleaned = text.strip()
-    fenced = re.search(r"```(?:json)?\s*(.*?)```", cleaned, re.DOTALL)
-    if fenced:
-        cleaned = fenced.group(1).strip()
-    start, end = cleaned.find("{"), cleaned.rfind("}")
-    if start == -1 or end <= start:
-        return {}
-    try:
-        items = json.loads(cleaned[start : end + 1]).get(key)
-    except (ValueError, AttributeError):
-        return {}
+    items = (reply_object(text) or {}).get(key)
     found = {}
     for item in items if isinstance(items, list) else []:
         if isinstance(item, dict) and isinstance(item.get("n"), int):

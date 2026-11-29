@@ -14,13 +14,11 @@ Only the memories an answer rests on count as borrowed.
 
 from __future__ import annotations
 
-import json
-import re
 from datetime import datetime, timezone
 from typing import Any
 
 from .errors import ApiError
-from .model_client import ModelError
+from .model_client import ModelError, reply_object
 
 UNKNOWN = "UNKNOWN"
 EVIDENCE_MEMORIES = 8
@@ -66,18 +64,7 @@ def evidence_text(memories: list[dict[str, Any]]) -> str:
 
 
 def _parse(text: str) -> dict[str, Any]:
-    cleaned = text.strip()
-    fenced = re.search(r"```(?:json)?\s*(.*?)```", cleaned, re.DOTALL)
-    if fenced:
-        cleaned = fenced.group(1).strip()
-    start, end = cleaned.find("{"), cleaned.rfind("}")
-    if start == -1 or end <= start:
-        return {}
-    try:
-        parsed = json.loads(cleaned[start : end + 1])
-    except ValueError:
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
+    return reply_object(text) or {}
 
 
 def _unknown(reason: str, memories: list[dict[str, Any]] | None = None, **extra: Any) -> dict[str, Any]:

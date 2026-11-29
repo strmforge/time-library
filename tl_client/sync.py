@@ -18,7 +18,7 @@ from .api import Api, ServerRefused, ServerUnreachable
 from .formats import (FormatSpec, _dig, extract_cwd, extract_message, extract_session_id, extract_surface, parse_time,
                       path_session_id, record_from_row, session_left_out, spec_from_report)
 from .redact import redact
-from .state import State
+from .state import State, current_name
 
 MAX_LINE_BYTES = 32 * 1024 * 1024
 BATCH_SEGMENTS = 200
@@ -658,5 +658,5 @@ def sync_all(api: Api, state: State) -> list[SyncResult]:
         str(state.config["agents"][result.agent]["agent_id"]): result.pending for result in results
     }
     if results:
-        api.heartbeat(backlog)
+        api.heartbeat(backlog, name=current_name(state.config))
     return results

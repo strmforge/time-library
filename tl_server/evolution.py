@@ -26,16 +26,14 @@ approves what is right. The model used is the "deep" slot (深度归纳).
 
 from __future__ import annotations
 
-import json
 import logging
-import re
 import threading
 import time
 from typing import Any
 
 from .errors import ApiError
 from .folding import StatementIndex
-from .model_client import ModelError
+from .model_client import ModelError, reply_object
 from .voiceprint import USER_VOICE_SQL, add_evidence
 
 log = logging.getLogger("tl_server.evolution")
@@ -124,14 +122,9 @@ def shelf_of(kind: str) -> str:
 
 
 def _json_reply(text: str, key: str) -> Any:
-    cleaned = text.strip()
-    fenced = re.search(r"```(?:json)?\s*(.*?)```", cleaned, re.DOTALL)
-    if fenced:
-        cleaned = fenced.group(1).strip()
-    start, end = cleaned.find("{"), cleaned.rfind("}")
-    if start == -1 or end <= start:
+    payload = reply_object(text)
+    if payload is None:
         raise ValueError("no JSON object in the reply")
-    payload = json.loads(cleaned[start : end + 1])
     if not isinstance(payload, dict) or not isinstance(payload.get(key), list):
         raise ValueError(f"reply has no {key} list")
     return payload

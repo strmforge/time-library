@@ -76,8 +76,11 @@ class Api:
     def report_agent(self, agent: dict[str, Any]) -> dict[str, Any]:
         return self._call("POST", "/api/v1/agents/report", {"agent": agent})
 
-    def heartbeat(self, backlog: dict[str, int]) -> dict[str, Any]:
-        reply = self._call("POST", "/api/v1/heartbeat", {"client_version": CLIENT_VERSION, "backlog": backlog})
+    def heartbeat(self, backlog: dict[str, int], paused: bool = False, name: str = "") -> dict[str, Any]:
+        body: dict[str, Any] = {"client_version": CLIENT_VERSION, "backlog": backlog, "paused": paused}
+        if name:
+            body["name"] = name  # what the computer is called now: the server follows a rename
+        reply = self._call("POST", "/api/v1/heartbeat", body)
         self.last_heartbeat = reply
         return reply
 

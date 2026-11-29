@@ -155,9 +155,15 @@ on may show that a new version exists, but the update installs nothing. See
 - History import: sessions from before you installed come in held; choose a
   range on **Import** (recent months, which agents, which projects) and start
   it, with the expected token use shown first.
-- A web admin on the server: overview, devices and agents, models, import,
-  projects (catalog, agents, whiteboard), and memories (evidence, evolution,
-  loans, lifecycle, ask-from-memory). The admin password can be changed, and
+- A small icon on each computer (the menu bar on macOS, the notification area
+  on Windows): what the client is doing, open the admin page, pause and resume
+  collecting on that computer (recall goes on), check for missed turns now,
+  open the log. Nothing to install for it; `tl.py pause` / `resume` do the same.
+- A web admin on the server: overview (with what last night's work did),
+  devices and agents, models, import, projects (catalog, agents, whiteboard),
+  and memories (evidence, evolution, loans, lifecycle, ask-from-memory; narrowed
+  by computer, agent and when it was said). Version, updates, language and the
+  admin password are under **About**. The admin password can be changed, and
   set again with the server key in the NAS's data folder if forgotten.
 
 ## Install
@@ -212,16 +218,16 @@ computer gets a shorter sentence without a token.
 
 ### 3. Updating
 
-The admin's **Overview** shows the version at the top: when there is a newer one, click
-**Update to …**; no image is pulled. The server downloads only its own program (under
-1 MB, from the image registry, checked by sha256), restarts, and runs it on trial: it
+The admin's **About** page shows the version, and the sidebar's **About** is marked when
+there is a newer one: click **Update to …**; no image is pulled. The server downloads only
+its own program (under 1 MB, from the image registry, checked by sha256), restarts, and runs it on trial: it
 counts as updated only once the new version answers as itself. If it does not work, the
 server goes back by itself; you can also go back by hand. Your data is not touched. A
 rare version that needs a newer Python or libraries says so, and then its image is
 pulled once: `docker compose pull && docker compose up -d`.
 
 Checking asks `api.github.com` which release is newest (only when you open Overview or
-click, with no identifiers). The clients follow the server's version by themselves.
+About, or click, with no identifiers). The clients follow the server's version by themselves.
 
 ## Moving from an earlier version
 

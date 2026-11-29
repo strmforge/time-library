@@ -141,8 +141,9 @@ Use the token from the sentence you were given (valid 24 hours, single use):
 PY TL/tl.py pair --server {server} --token <TOKEN>
 ```
 
-Add `--name "<name>"` only if the computer should be called something other
-than its system name.
+The computer is shown by the name in its own settings, and when it is renamed
+the server follows. Add `--name "<name>"` only if its owner wants it called
+something else (`PY TL/tl.py name --follow` goes back to its own name).
 
 ## 4. Describe yourself, check it, report it
 

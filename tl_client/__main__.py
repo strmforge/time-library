@@ -23,9 +23,10 @@ from typing import Any
 from pathlib import Path
 
 from . import CLIENT_VERSION
+from . import desktop
 from .api import Api, ServerRefused, ServerUnreachable
 from .formats import BUILTIN_FORMATS, spec_from_report
-from .state import State, default_device_name, machine_uid, os_label
+from .state import State, current_name, default_device_name, machine_uid, os_label
 from .sync import DEFAULT_GLOB, sync_all
 
 
@@ -50,7 +51,10 @@ def cmd_pair(state: State, args: argparse.Namespace) -> int:
         print(f"found the server at {args.server}")
     api = Api(args.server)
     device_uid = state.config.get("device_uid") or machine_uid()
-    name = args.name or state.config.get("device_name") or default_device_name()
+    system_name = default_device_name()
+    given = bool(args.name and args.name.strip() and args.name.strip() != system_name)
+    # Without --name the computer keeps the name in its own settings, and follows it when it is renamed.
+    name = args.name.strip() if given else ((state.config.get("device_name") if state.config.get("name_given") else "") or system_name)
     paired = api.pair(
         args.token,
         {"device_uid": device_uid, "name": name, "os": os_label(), "client_version": CLIENT_VERSION},
@@ -66,6 +70,7 @@ def cmd_pair(state: State, args: argparse.Namespace) -> int:
         device_id=paired["device_id"],
         device_uid=device_uid,
         device_name=name,
+        name_given=given or bool(state.config.get("name_given") and not args.name),
         device_token=paired["device_token"],
     )
     state.save_config()
@@ -168,7 +173,11 @@ def _print_results(results) -> None:
 
 
 def cmd_sync(state: State, _args: argparse.Namespace) -> int:
-    _print_results(sync_all(_api(state), state))
+    api = _api(state)
+    if desktop.is_paused(state.home):
+        print("collecting is paused on this computer: nothing read or sent (`resume` carries on)")
+        return 0
+    _print_results(sync_all(api, state))
     return 0
 
 
@@ -189,6 +198,7 @@ def _supervise(args: argparse.Namespace) -> int:
     command += ["run", "--worker", "--interval", str(args.interval)]
     if args.log:
         command += ["--log", args.log]
+    desktop.at_login(Path(args.home).expanduser() if args.home else State().home)
     while True:
         try:
             code = subprocess.run(command, check=False).returncode
@@ -210,6 +220,7 @@ def cmd_run(state: State, args: argparse.Namespace) -> int:
         log = open(Path(args.log).expanduser(), "a", encoding="utf-8", buffering=1)  # noqa: SIM115
         sys.stdout = sys.stderr = _Stamped(log)
     refresh_skills(state)  # a worker starts after every update: skills follow the client
+    report = desktop.Report(state.home, state.config.get("server_url", ""), state.config.get("device_name", ""), CLIENT_VERSION)
     was_down = False
     down_since: float | None = None
     last_search: float | None = None
@@ -219,8 +230,26 @@ def cmd_run(state: State, args: argparse.Namespace) -> int:
         # pairing, happens in another process and must not be overwritten here.
         state = State(state.home)
         api = Api(state.config["server_url"], state.config["device_token"])
+        report.data["server"] = state.config["server_url"]
+        name = current_name(state.config)
+        report.data["device"] = name
+        if name != state.config.get("device_name"):
+            # The computer was renamed: the server hears it with the next heartbeat.
+            state.config["device_name"] = name
+            state.save_config()
+            print(f"this computer is now called '{name}'")
+        desktop.keep_icon(state.home, state.config)
+        paused = desktop.is_paused(state.home)
         try:
-            results = sync_all(api, state)
+            results = []
+            if paused:
+                # The owner paused collecting here: nothing is read; the server still hears
+                # from this computer (and that it is paused), and updates still come.
+                api.heartbeat({}, paused=True, name=name)
+                report.round("paused")
+            else:
+                results = sync_all(api, state)
+                report.round("ok", results)
             revoked_notice = False
             down_since = None
             if was_down:
@@ -228,9 +257,11 @@ def cmd_run(state: State, args: argparse.Namespace) -> int:
                 was_down = False
             if any(result.accepted or result.notes for result in results):
                 _print_results(results)
+            if not paused:
+                _maybe_verify(api, state, report, asked=desktop.take_verify_request(state.home))
             _maybe_update(api)
-            _maybe_verify(api, state)
         except ServerUnreachable as error:
+            report.round("unreachable", problem=str(error)[:200])
             if not was_down:
                 print(f"server not reachable ({error}); will keep trying, nothing is lost")
             was_down = True
@@ -244,11 +275,13 @@ def cmd_run(state: State, args: argparse.Namespace) -> int:
                     down_since = None
         except ServerRefused as refusal:
             if refusal.status == 401:
+                report.round("revoked")
                 # Revoked. Stay quiet and keep waiting: pairing again brings it back.
                 if not revoked_notice:
                     print("the server no longer accepts this computer's token (revoked); waiting to be paired again")
                 revoked_notice = True
             else:
+                report.round("refused", problem=str(refusal)[:200])
                 print(f"server refused: {refusal}")
         if sys.stdout is not None:
             sys.stdout.flush()
@@ -259,18 +292,22 @@ VERIFY_EVERY = 3600.0
 _last_verify: float | None = None
 
 
-def _maybe_verify(api: Api, state: State) -> None:
-    """Now and then, a little: whether anything in the session files never reached the server."""
+def _maybe_verify(api: Api, state: State, report: "desktop.Report | None" = None, *, asked: bool = False) -> None:
+    """Now and then, a little: whether anything in the session files never reached the server.
+    `asked`: the owner asked for it (from the icon), so now."""
     global _last_verify
     now = time.monotonic()
     if _last_verify is None:
         _last_verify = now - VERIFY_EVERY + 300  # not while a computer is still starting up
-    if now - _last_verify < VERIFY_EVERY:
+    if now - _last_verify < VERIFY_EVERY and not asked:
         return
     _last_verify = now
     from .verify import verify_round
 
-    for name, found in verify_round(api, state).items():
+    found_all = verify_round(api, state)
+    if report is not None:
+        report.verified(found_all)
+    for name, found in found_all.items():
         if found["missing"]:
             print(f"verify {name}: {found['missing']} turns were not on the server; {found['repaired']} sent now"
                   + (f", {found['held_back']} held back (tl.py verify --repair sends them)" if found["held_back"] else ""))
@@ -446,6 +483,12 @@ def cmd_status(state: State, _args: argparse.Namespace) -> int:
         return 0
     print(f"computer: {state.config.get('device_name')}  server: {state.config.get('server_url')}")
     print(f"log: {state.home / 'client.log'}  python: {sys.executable}")
+    if desktop.is_paused(state.home):
+        print("collecting: paused on this computer (`resume` carries on; recall still works)")
+    seen = desktop.read_status(state.home)
+    if seen.get("at"):
+        print(f"background client: {seen.get('state')} as of {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(seen['at']))}"
+              f", {seen.get('sent_today', 0)} turns sent today")
     for name, agent in sorted(state.config.get("agents", {}).items()):
         files = len(state.progress.get(name, {}))
         paused = " [paused]" if agent.get("paused") else ""
@@ -552,6 +595,62 @@ class _Stamped:
         self.out.flush()
 
 
+def cmd_name(state: State, args: argparse.Namespace) -> int:
+    """A name of the owner's own for this computer, or (--follow) the name in its own settings again."""
+    if args.follow or not args.name:
+        if not args.follow:
+            print(f"this computer is called '{current_name(state.config)}'"
+                  + (" (a name given here; `name --follow` uses the computer's own)" if state.config.get("name_given")
+                     else " (its own name: renaming the computer renames it on the server)"))
+            return 0
+        state.config["name_given"] = False
+        state.config["device_name"] = default_device_name()
+    else:
+        state.config["name_given"] = True
+        state.config["device_name"] = args.name.strip()
+    state.save_config()
+    name = current_name(state.config)
+    if state.paired:
+        try:
+            _api(state).heartbeat({}, paused=desktop.is_paused(state.home), name=name)
+        except (ServerUnreachable, ServerRefused):
+            pass  # the background client tells the server at its next round
+    print(f"this computer is now called '{name}' on the server")
+    return 0
+
+
+def cmd_pause(state: State, _args: argparse.Namespace) -> int:
+    desktop.pause(state.home)
+    print("collecting paused on this computer: nothing is read or sent until `resume` (recall still works)")
+    return 0
+
+
+def cmd_resume(state: State, _args: argparse.Namespace) -> int:
+    desktop.resume(state.home)
+    print("collecting resumed: the client carries on from where it stopped reading")
+    return 0
+
+
+def cmd_icon(state: State, args: argparse.Namespace) -> int:
+    if not desktop.icon_supported():
+        print("no desktop icon on this system; `status` shows the same")
+        return 0
+    if args.action == "off":
+        state.config["icon"] = False
+        state.save_config()
+        desktop.stop_icon(state.home)
+        print("the icon is off and stays off (`icon on` brings it back)")
+        return 0
+    state.config.pop("icon", None)
+    state.save_config()
+    (state.home / desktop.ICON_OFF).unlink(missing_ok=True)
+    if desktop.icon_running(state.home):
+        print("the icon is already showing")
+    elif desktop.start_icon(state.home) is not None:
+        print("the icon is showing")
+    return 0
+
+
 def cmd_service(state: State, args: argparse.Namespace) -> int:
     from . import service
 
@@ -559,6 +658,7 @@ def cmd_service(state: State, args: argparse.Namespace) -> int:
         _api(state)  # only a paired client is worth keeping running
         print(service.install(state.home))
     else:
+        desktop.stop_icon(state.home)
         print(service.uninstall())
     return 0
 
@@ -676,6 +776,15 @@ def main(argv: list[str] | None = None) -> int:
     skill = commands.add_parser("skill", help="write the Time Library skill into an agent's skills folder")
     skill.add_argument("--into", required=True, help="the skills folder the agent reads (it reports this itself)")
     skill.set_defaults(func=cmd_skill)
+    nm = commands.add_parser("name", help="what this computer is called on the server (by default its own name, followed when it is renamed)")
+    nm.add_argument("name", nargs="?", help="a name of your own for it")
+    nm.add_argument("--follow", action="store_true", help="use the computer's own name again, and follow it")
+    nm.set_defaults(func=cmd_name)
+    commands.add_parser("pause", help="pause collecting on this computer (recall still works)").set_defaults(func=cmd_pause)
+    commands.add_parser("resume", help="resume collecting on this computer").set_defaults(func=cmd_resume)
+    icon = commands.add_parser("icon", help="the menu bar / notification area icon (macOS, Windows)")
+    icon.add_argument("action", choices=["on", "off"], nargs="?", default="on")
+    icon.set_defaults(func=cmd_icon)
     svc = commands.add_parser("service", help="keep the client running in the background (starts at login)")
     svc.add_argument("action", choices=["install", "uninstall"])
     svc.set_defaults(func=cmd_service)

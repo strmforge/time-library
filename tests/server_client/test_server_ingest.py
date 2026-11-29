@@ -370,3 +370,66 @@ def test_writes_are_never_held_back_by_folding_the_log(tmp_path):
         assert store._db.execute("PRAGMA journal_size_limit").fetchone()[0] == store_module.WAL_SHRINK_BYTES
     finally:
         store.close()
+
+
+def test_imported_turns_sent_again_live_are_found_by_key_not_by_going_through_the_history(server):
+    """Left to itself SQLite went through all of an agent's imported history for every such batch (35 s on a NAS)."""
+    token = pair(server)["device_token"]
+    agent_id = report(server, token)
+    turns = [{"segment_uid": f"old-turn-{n:04d}", "session_id": "s", "source_file": "a.jsonl", "position": n, "role": "user",
+              "text": f"第 {n} 句", "ts": f"2026-11-01T08:{n // 60:02d}:{n % 60:02d}Z"} for n in range(100)]
+    assert server.call("POST", "/api/v1/ingest", {"agent_id": agent_id, "segments": turns, "origin": "import"}, token=token)[1]["accepted"] == 100
+    db = server.httpd.store._db
+    ran: list[str] = []
+    db.set_trace_callback(ran.append)
+    again = [{**turn, "segment_uid": f"new-{turn['segment_uid']}", "source_file": "b.jsonl"} for turn in turns]
+    reply = server.call("POST", "/api/v1/ingest", {"agent_id": agent_id, "segments": again}, token=token)[1]
+    db.set_trace_callback(None)
+    assert (reply["accepted"], reply["duplicates"]) == (0, 100)
+    assert db.execute("SELECT COUNT(*) FROM segments WHERE imported = 1").fetchone()[0] == 0  # a live session: not held any more
+    (update,) = [statement for statement in ran if statement.startswith("UPDATE segments")]
+    plan = " ".join(row[3] for row in db.execute("EXPLAIN QUERY PLAN " + update))
+    assert "idx_segments_content (agent_id=? AND content_key=?)" in plan
+
+
+def test_starting_again_reads_no_table_whole(tmp_path, monkeypatch):
+    """After a NAS restart everything comes from a cold disk: going through the stored dialogue or all memories before
+    answering meant many minutes without a server, and Docker waiting for the same disk."""
+    first = create_server(str(tmp_path), "127.0.0.1", 0)
+    threading.Thread(target=first.serve_forever, daemon=True).start()
+    api = Api(first.server_address[1])
+    api.admin = (tmp_path / "admin_token.txt").read_text().strip()
+    token = pair(api)["device_token"]
+    agent_id = report(api, token)
+    assert api.call("POST", "/api/v1/ingest", {"agent_id": agent_id, "segments": [segment(0), segment(1)]}, token=token)[0] == 200
+    with first.store._tx() as db:
+        db.execute("INSERT INTO memories(fingerprint, statement, kind, agent_id, session_id, created_at) VALUES('f', 'm', 'fact', ?, 's', 0)", (agent_id,))
+        db.execute("INSERT INTO memory_evidence(memory_id, segment_id, quote) VALUES(1, 1, 'x')")
+    first.shutdown()
+    first.server_close()
+    first.store.close()
+
+    here, ran = threading.get_ident(), []
+    connect = store_module.sqlite3.connect
+
+    def watched(path, *args, **kwargs):
+        db = connect(path, *args, **kwargs)
+        db.set_trace_callback(lambda statement: ran.append((str(path), statement)) if threading.get_ident() == here else None)
+        return db
+
+    monkeypatch.setattr(store_module.sqlite3, "connect", watched)
+    again = create_server(str(tmp_path), "127.0.0.1", 0)
+    monkeypatch.undo()
+    again.server_close()
+    again.store.close()
+    small = tuple(f"SCAN {name}" for name in ("devices", "agents", "meta", "pragma", "distill_runs", "evolution_runs", "doctor_runs", "compare_runs"))
+    looked = 0
+    for path, statement in ran:
+        if not statement.lstrip().upper().startswith(("SELECT", "UPDATE", "DELETE", "WITH", "INSERT")) or " sqlite_master" in statement:
+            continue
+        db = connect(path)
+        plan = [row[3] for row in db.execute("EXPLAIN QUERY PLAN " + statement)]
+        db.close()
+        looked += 1
+        assert not [step for step in plan if step.startswith("SCAN") and not step.startswith(small)], (path, statement, plan)
+    assert looked

@@ -29,6 +29,7 @@ PAIRING_TTL_SECONDS = 24 * 3600
 MAX_BATCH_SEGMENTS = 500
 MAX_TEXT_CHARS = 200_000
 CHECKPOINT_SECONDS = 10
+READ_AHEAD_BYTES = 4 * 1024 * 1024
 WAL_SHRINK_BYTES = 64 * 1024 * 1024
 MAX_POSITION = 2**62
 ROLES = ("user", "assistant")
@@ -188,6 +189,18 @@ def preflight_seen(agent, use) -> dict[str, Any]:
     return seen
 
 
+def _memory_available() -> int:
+    """Bytes of memory the system can give away (0: not known)."""
+    try:
+        with open("/proc/meminfo", encoding="ascii") as file:
+            for line in file:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+
 class Store:
     def __init__(self, data_dir: str | os.PathLike[str], *, clock: Callable[[], float] = time.time) -> None:
         self.data_dir = Path(data_dir)
@@ -231,7 +244,7 @@ class Store:
         if "chars" not in columns:
             # Kept beside the text so totals never have to read the text itself.
             self._db.execute("ALTER TABLE segments ADD COLUMN chars INTEGER NOT NULL DEFAULT -1")
-        self._db.execute("UPDATE segments SET chars = LENGTH(text) WHERE chars < 0")
+        self._fill_chars()
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_segments_session ON segments(agent_id, session_id, id)")
         # Answers "what is still waiting, and how much" from the index alone.
         self._db.execute("CREATE INDEX IF NOT EXISTS idx_segments_pending ON segments(imported, agent_id, session_id, id, chars)")
@@ -244,6 +257,9 @@ class Store:
         if "recent_prompts" not in {row["name"] for row in self._db.execute("PRAGMA table_info(agents)")}:
             # When the user last asked this agent something (JSON, live prompts only).
             self._db.execute("ALTER TABLE agents ADD COLUMN recent_prompts TEXT NOT NULL DEFAULT '[]'")
+        if "paused_at" not in {row["name"] for row in self._db.execute("PRAGMA table_info(devices)")}:
+            # Since when the owner has paused collecting on that computer (from its icon or `tl.py pause`).
+            self._db.execute("ALTER TABLE devices ADD COLUMN paused_at REAL")
         if "surface" not in {row["name"] for row in self._db.execute("PRAGMA table_info(sessions)")}:
             # Where a session was started (an agent's desktop app or its command line), as its records say.
             self._db.execute("ALTER TABLE sessions ADD COLUMN surface TEXT NOT NULL DEFAULT ''")
@@ -340,6 +356,15 @@ class Store:
             db.execute("ALTER TABLE agents ADD COLUMN segments_total INTEGER NOT NULL DEFAULT 0")
             db.execute("UPDATE agents SET segments_total = (SELECT COUNT(*) FROM segments s WHERE s.agent_id = agents.id)")
 
+    def _fill_chars(self) -> None:
+        """Once: how long each stored turn is. Every upload since says so itself; looking for what lacks it reads
+        the whole table (minutes on a NAS's hard disk after a restart, with Docker waiting for the same disk)."""
+        with self._tx() as db:
+            if db.execute("SELECT 1 FROM meta WHERE key='segments_chars_filled'").fetchone():
+                return
+            db.execute("UPDATE segments SET chars = LENGTH(text) WHERE chars < 0")
+            db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES('segments_chars_filled', '1')")
+
     def _fill_session_spans(self) -> None:
         """Once: when each stored conversation took place. Every upload since keeps it current."""
         with self._tx() as db:
@@ -358,6 +383,33 @@ class Store:
         """A read-only connection that never waits behind writes."""
         with self._read_lock:
             yield self._read_db
+
+    @contextmanager
+    def reader(self) -> Iterator[sqlite3.Connection]:
+        """A connection of its own, for reading a great deal at once (after a restart, from a cold disk, that takes
+        minutes): whoever reads a little meanwhile does not wait behind it."""
+        db = sqlite3.connect(self.data_dir / "server.db", check_same_thread=False, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        try:
+            db.execute("PRAGMA query_only=ON")
+            yield db
+        finally:
+            db.close()
+
+    def read_ahead(self) -> bool:
+        """Read the database once, from front to back, so that what follows finds it in memory: a hard disk does that in
+        under a minute, and takes many minutes over the same pages one by one. Only when it fits in memory easily."""
+        path = self.data_dir / "server.db"
+        free = _memory_available()
+        try:
+            if not free or path.stat().st_size > free / 2:
+                return False
+            with path.open("rb", buffering=0) as file:
+                while file.read(READ_AHEAD_BYTES) and not self._closing.is_set():
+                    time.sleep(0.005)  # others want the disk, too
+        except OSError:
+            return False
+        return True
 
     def close(self) -> None:
         self._closing.set()
@@ -597,6 +649,7 @@ class Store:
                 and max(device["last_seen_at"] or 0, pending.get(device["id"], 0)) >= online_after,
                 "revoked": device["revoked_at"] is not None,
                 "revoked_at": device["revoked_at"],
+                "paused_at": device["paused_at"] if "paused_at" in device.keys() else None,
                 "agents": by_device.get(device["id"], []),
             }
             for device in devices
@@ -752,8 +805,11 @@ class Store:
             raise ApiError(403, "agent_disconnected")
         return agent_id
 
-    def heartbeat(self, device_id: int, client_version: Any, backlog: Any) -> None:
+    def heartbeat(self, device_id: int, client_version: Any, backlog: Any, paused: Any = False, name: Any = None) -> None:
+        """name: what the computer is called now (its own name, or one its owner gave it); a rename follows."""
         version = _optional_text(client_version, "client_version", max_len=64)
+        paused = paused is True
+        name = _optional_text(name, "name", max_len=128).strip()
         if backlog is None:
             backlog = {}
         if not isinstance(backlog, Mapping) or len(backlog) > 256:
@@ -767,10 +823,14 @@ class Store:
             except (TypeError, ValueError):
                 raise ApiError(400, "invalid_field", "backlog keys must be agent ids") from None
         with self._tx() as db:
+            now = self._clock()
             db.execute(
-                "UPDATE devices SET last_seen_at=?, client_version=CASE WHEN ?='' THEN client_version ELSE ? END WHERE id=?",
-                (self._clock(), version, version, device_id),
+                "UPDATE devices SET last_seen_at=?, client_version=CASE WHEN ?='' THEN client_version ELSE ? END, "
+                "paused_at=CASE WHEN ? THEN COALESCE(paused_at, ?) ELSE NULL END WHERE id=?",
+                (now, version, version, int(paused), now, device_id),
             )
+            if name:
+                db.execute("UPDATE devices SET name = ? WHERE id = ? AND name != ?", (name, device_id, name))
             db.executemany("UPDATE agents SET backlog=? WHERE id=? AND device_id=?", updates)
 
     # ---- dialogue --------------------------------------------------------
@@ -871,8 +931,10 @@ class Store:
                 keys = [row[9] for row in rows if row[9]]
                 for index in range(0, len(keys), 500):
                     chunk = keys[index : index + 500]
+                    # By the key's own index: left to itself SQLite goes through all of the agent's imported history.
                     db.execute(
-                        f"UPDATE segments SET imported = 0 WHERE agent_id = ? AND imported = 1 AND content_key IN ({','.join('?' * len(chunk))})",
+                        "UPDATE segments INDEXED BY idx_segments_content SET imported = 0 WHERE agent_id = ? AND imported = 1"
+                        f" AND content_key != '' AND content_key IN ({','.join('?' * len(chunk))})",
                         (agent_id, *chunk),
                     )
         return {"accepted": accepted, "duplicates": len(rows) - accepted}
@@ -947,7 +1009,7 @@ class Store:
             for start in range(0, len(left), 400):
                 part = left[start : start + 400]
                 same.update(row[0] for row in db.execute(
-                    f"SELECT content_key FROM segments WHERE agent_id = ? AND content_key != '' AND content_key IN ({','.join('?' * len(part))})",
+                    f"SELECT content_key FROM segments INDEXED BY idx_segments_content WHERE agent_id = ? AND content_key != '' AND content_key IN ({','.join('?' * len(part))})",
                     (agent_id, *part)))
         return [uid for uid, key in zip(uids, keys) if uid not in known and key not in same]
 

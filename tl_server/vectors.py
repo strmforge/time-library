@@ -302,7 +302,7 @@ class Vectors:
     def _load_matrix(self) -> None:
         import numpy as np
 
-        with self._store.reading() as db:
+        with self._store.reader() as db:
             rows = db.execute("SELECT memory_id, vector FROM memory_vectors ORDER BY memory_id").fetchall()
         ids = np.array([row[0] for row in rows], dtype=np.int64)
         matrix = np.stack([np.frombuffer(row[1], dtype=np.float16) for row in rows]).astype(np.float32) if rows else None

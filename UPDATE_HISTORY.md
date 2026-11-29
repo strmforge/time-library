@@ -1,10 +1,18 @@
 # Time Library Update History
 
 This page keeps the longer release highlights out of the README homepage. The
-current release is 2026.11.23.2, a rebuild; see [RELEASE_NOTES_2026.11.23.2.md](RELEASE_NOTES_2026.11.23.2.md).
+current release is 2026.11.30.4; see [RELEASE_NOTES_2026.11.30.4.md](RELEASE_NOTES_2026.11.30.4.md).
+2026.11.23.2 was the rebuild; see [RELEASE_NOTES_2026.11.23.2.md](RELEASE_NOTES_2026.11.23.2.md).
 For engineering-level changes, see [CHANGELOG.md](CHANGELOG.md).
 
 ## 中文
+
+### 2026.11.30.4
+
+- **电脑上的小图标回来了**（Mac 菜单栏、Windows 通知区）：看状态、打开后台、暂停/继续采集、立即核对漏收、打开日志。
+- **电脑用它自己的名字**，改名后后台自动跟上；`tl.py name` 可起自己的名字。
+- **总览「昨夜整理」**、**记忆按电脑 / agent / 对话时间筛**、**「关于」页**（版本与更新、语言、密码）。
+- **修复**：历史整理不用再手点；引文带代码块的模型回复能完整读出；NAS 重启后一分钟内就能用（不再整表读取，btrfs 碎片会整理）；重复上传不再拖慢。
 
 ### 2026.11.23.2（重构）
 
@@ -164,6 +172,13 @@ For engineering-level changes, see [CHANGELOG.md](CHANGELOG.md).
 - **Hermes 默认只读消费**：Hermes 以只读方式读取共享本地记忆底座。
 
 ## English
+
+### 2026.11.30.4
+
+- **The small icon on each computer is back** (the macOS menu bar, the Windows notification area): status, open the admin page, pause / resume collecting, check for missed turns now, open the log.
+- **Computers keep their own names**, and the server follows a rename; `tl.py name` gives one of your own.
+- **Last night** on Overview, **memories narrowed by computer / agent / when it was said**, and an **About** page (version and updates, language, password).
+- **Fixed**: history organising no longer waits for a click; model replies whose quotes hold code blocks are read whole; the server is up within a minute after a NAS restart (no whole-table reads at start, btrfs fragmentation put right); uploading stored turns again no longer holds things up.
 
 ### 2026.11.23.2 (a rebuild)
 

@@ -7,10 +7,12 @@ import logging
 import os
 import signal
 import sys
+import threading
 
 from . import DEFAULT_PORT, SERVER_VERSION
 from .app import create_server
 
+WARM_SECONDS = 300  # how long what can wait lets the first reading of the memories go before it
 RESTART = 75  # tells the container's launcher to start the server again (see deploy/nas/launcher.py)
 
 
@@ -37,18 +39,33 @@ def main() -> None:
         store.server_id,
         store.admin_token_path,
     )
-    httpd.local_model.resume_on_boot()  # type: ignore[attr-defined]
-    httpd.distiller.run_scheduler()  # type: ignore[attr-defined]
-    httpd.evolution.run_scheduler()  # type: ignore[attr-defined]
-    httpd.vectors.start()  # type: ignore[attr-defined]  (only if recall by meaning is switched on)
-    httpd.doctor.run_scheduler()  # type: ignore[attr-defined]
-    httpd.words.start()  # type: ignore[attr-defined]
-    httpd.continuity.run_scheduler()  # type: ignore[attr-defined]
+    starting, stopping = threading.Lock(), threading.Event()
+
+    def background() -> None:
+        # From a cold disk the memories are read first, in one go; all of these at once, each reading here and
+        # there, would take many times as long and hold the pages up meanwhile.
+        httpd.recall.wait_warm(WARM_SECONDS)  # type: ignore[attr-defined]
+        with starting:
+            if stopping.is_set():
+                return
+            httpd.local_model.resume_on_boot()  # type: ignore[attr-defined]
+            httpd.distiller.run_scheduler()  # type: ignore[attr-defined]
+            httpd.evolution.run_scheduler()  # type: ignore[attr-defined]
+            httpd.vectors.start()  # type: ignore[attr-defined]  (only if recall by meaning is switched on)
+            httpd.doctor.run_scheduler()  # type: ignore[attr-defined]
+            httpd.words.start()  # type: ignore[attr-defined]
+            httpd.continuity.run_scheduler()  # type: ignore[attr-defined]
+            httpd.files.start()  # type: ignore[attr-defined]
+
+    threading.Thread(target=background, daemon=True, name="background").start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        with starting:
+            stopping.set()
+        httpd.files.shutdown()  # type: ignore[attr-defined]
         httpd.evolution.shutdown()  # type: ignore[attr-defined]
         httpd.vectors.shutdown()  # type: ignore[attr-defined]
         httpd.doctor.shutdown()  # type: ignore[attr-defined]

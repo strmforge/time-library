@@ -114,11 +114,28 @@ def machine_uid() -> str:
 
 
 def default_device_name() -> str:
+    """The name the computer has in its own settings (macOS: General > About; Windows, Linux: the computer name)."""
     if platform.system() == "Darwin":
         name = _run(["scutil", "--get", "ComputerName"]).strip()
         if name:
             return name
     return platform.node() or "unnamed-computer"
+
+
+NAME_LOOK_EVERY = 60.0
+_looked: tuple[float, str] | None = None
+
+
+def current_name(config: dict[str, Any]) -> str:
+    """What this computer is called on the server: a name its owner gave it (`tl.py name`), or else
+    the name in its own settings, as it is now: renaming the computer renames it on the server."""
+    global _looked
+    if config.get("name_given") and config.get("device_name"):
+        return str(config["device_name"])
+    now = time.monotonic()
+    if _looked is None or now - _looked[0] >= NAME_LOOK_EVERY:
+        _looked = (now, default_device_name())
+    return _looked[1]
 
 
 def os_label() -> str:

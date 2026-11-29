@@ -441,7 +441,7 @@ class McpServer:
         except ServerRefused as refusal:
             if name == "time_library_whiteboard" and refusal.message:
                 return self._text(refusal.message, error=True)  # it says what was wrong and shows a call that works
-            if refusal.code in ("model_not_configured", "model_failed") and refusal.message:
+            if refusal.code in ("model_not_configured", "model_failed", "warming_up") and refusal.message:
                 return self._text(refusal.message, error=True)
             if refusal.code == "memory_not_found":
                 return self._text("没有这个编号的记忆(可能已经被清除)。", error=True)

@@ -85,6 +85,9 @@ def windows_script(log: Path) -> str:
         f"Stop-ScheduledTask -TaskName {_ps(TASK_NAME)} -ErrorAction SilentlyContinue\n"
         "Get-CimInstance Win32_Process -Filter \"Name like 'python%'\" | Where-Object { $_.CommandLine -like '*tl_client*run*--worker*' } "
         "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\n"
+        # Its desktop icon goes with it; the new worker starts it again.
+        "Get-CimInstance Win32_Process -Filter \"Name = 'powershell.exe'\" | Where-Object { $_.CommandLine -like '*icon_win.ps1*' } "
+        "| ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }\n"
         f"$action = New-ScheduledTaskAction -Execute {_ps(python)} -Argument {_ps(arguments)} -WorkingDirectory {_ps(str(app_dir()))}\n"
         "$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME\n"
         "$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "

@@ -391,3 +391,22 @@ def probe(base_url: str, protocol: str, api_key: str, model: str, timeout: float
     """The smallest real call: proves address, protocol, key and model (and a thinking level) together."""
     reply = complete(base_url, protocol, api_key, model, "Reply with the single word: OK", max_tokens=16, timeout=timeout, effort=effort, on_send=on_send)
     return {"latency_ms": reply["latency_ms"]}
+
+
+def reply_object(text: str) -> dict[str, Any] | None:
+    """The JSON object a model was asked to answer with: the reply itself, the reply in a code block, or the first
+    object in it. A code block inside the object (a quote may hold one) is not taken for the reply."""
+    cleaned = (text or "").strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```[A-Za-z]*\s*", "", cleaned)
+        cleaned = re.sub(r"\s*```\s*$", "", cleaned)
+    decoder, start, tries = json.JSONDecoder(), cleaned.find("{"), 0
+    while start != -1 and tries < 20:
+        try:
+            found, _ = decoder.raw_decode(cleaned, start)
+        except ValueError:
+            found = None
+        if isinstance(found, dict):
+            return found
+        start, tries = cleaned.find("{", start + 1), tries + 1
+    return None

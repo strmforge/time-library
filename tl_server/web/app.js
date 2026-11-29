@@ -78,6 +78,11 @@
     memories: null, // { memories, counts, retention_days, now }
     memQuery: '',
     memFilter: '', // '' | 'active' | 'expired' | 'folded'
+    memDevice: '', // the memory list narrowed to one computer (its id)…
+    memAgent: '', // …or to one agent (its id)
+    memRange: '', // when the dialogue was: '' | '7' | '30' | '90' (days) | 'custom'
+    memSince: '', // custom range, as days (2026-11-23)
+    memUntil: '',
     memShelf: '', // '' | 'preferences' | 'decisions' | 'facts' | 'experience' | 'corrected'
     evolution: null, // how memories are replaced and drawn up into experience
     vectors: null, // recall by meaning: the small embedding model on the server
@@ -137,6 +142,7 @@
     eyeOff: '<path d="M3 3l18 18"/><path d="M10.6 5.1A10.9 10.9 0 0 1 12 5c6.5 0 10 7 10 7a17.6 17.6 0 0 1-3.2 4.2M6.6 6.6C3.9 8.4 2 12 2 12s3.5 7 10 7a10.6 10.6 0 0 0 5.4-1.6"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/>',
     copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>',
     close: '<path d="M6 6l12 12M18 6L6 18"/>',
+    about: '<circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><path d="M12 7.5h.01"/>',
   };
 
   function icon(name, size) {
@@ -240,6 +246,18 @@
     return ok;
   }
 
+  function localDay(time) {
+    const day = new Date(time);
+    return `${day.getFullYear()}-${String(day.getMonth() + 1).padStart(2, '0')}-${String(day.getDate()).padStart(2, '0')}`;
+  }
+
+  // The days of dialogue the memory list is narrowed to.
+  function memoryDays() {
+    if (state.memRange === 'custom') return { since: state.memSince, until: state.memUntil };
+    const days = Number(state.memRange);
+    return days ? { since: localDay(Date.now() - (days - 1) * 86400000), until: '' } : { since: '', until: '' };
+  }
+
   function startOfToday() {
     const day = new Date();
     day.setHours(0, 0, 0, 0);
@@ -264,7 +282,7 @@
   function paintKey() {
     const overview = state.overview ? Object.assign({}, state.overview, { now: 0 }) : null;
     // Relative times ("3 分钟前") only change by the minute, and only two pages show them.
-    const minute = state.route === 'overview' || state.route === 'devices' ? Math.floor(state.now / 60) : 0;
+    const minute = ['overview', 'devices', 'about'].includes(state.route) ? Math.floor(Date.now() / 60000) : 0;
     const memories = state.memories ? Object.assign({}, state.memories, { now: 0 }) : null;
     return JSON.stringify([state.route, state.devices, overview, state.models, state.localModel, state.distill, memories, state.memDetail, minute, state.loadError,
       state.scopeDraft, state.scopePreview, state.evolution, state.vectors, state.projects, state.memProject, state.doctor,
@@ -292,6 +310,8 @@
           clearTimeout(busyTimer);
           busyTimer = setTimeout(() => { if (state.route === 'overview') refresh(true); }, 3000);
         }
+      } else if (state.route === 'about') {
+        await loadUpdate();
       } else if (state.route === 'models') {
         const query = new URLSearchParams({ since: String(startOfToday()) });
         if (state.sentTask) query.set('task', state.sentTask);
@@ -319,6 +339,11 @@
         if (state.memQuery.trim()) params.set('query', state.memQuery.trim());
         if (state.memFilter) params.set('status', state.memFilter);
         if (state.memShelf) params.set('shelf', state.memShelf);
+        if (state.memAgent) params.set('agent', state.memAgent);
+        else if (state.memDevice) params.set('device', state.memDevice);
+        const days = memoryDays();
+        if (days.since) params.set('since', days.since);
+        if (days.until) params.set('until', days.until);
         const [reply, distill, evolution] = await Promise.all([
           api('GET', `/api/v1/admin/memories?${params}`), api('GET', '/api/v1/admin/distill'), api('GET', '/api/v1/admin/evolution')]);
         state.memories = reply;
@@ -339,6 +364,8 @@
           }
         }
       }
+      // The sidebar marks a newer version on every page; the overview and About pages ask whether there is one.
+      if (!state.update) state.update = await api('GET', '/api/v1/admin/update');
       state.loadError = '';
     } catch (error) {
       if (error.status === 401) {
@@ -474,29 +501,24 @@
     ['memory', t('记忆')],
   ];
 
+  async function signOut() {
+    try { await api('POST', '/api/v1/admin/session/logout', {}); } catch (error) { /* already out */ }
+    state.gate = 'login';
+    state.devices = null;
+    state.overview = null;
+    render();
+  }
+
   function viewShell(content) {
-    async function signOut() {
-      try { await api('POST', '/api/v1/admin/session/logout', {}); } catch (error) { /* already out */ }
-      state.gate = 'login';
-      state.devices = null;
-      state.overview = null;
-      render();
-    }
+    const u = state.update;
+    const newer = Boolean(u && u.available && u.latest && !u.bad.includes(u.latest.version));
+    const link = (id, label, extra) => h('a', { class: 'nav-link', href: `#/${id}`, 'aria-current': state.route === id ? 'page' : null },
+      icon(id, 20), h('span', {}, label), extra || null);
     return h('div', { class: 'shell' },
-      h('nav', { class: 'nav', 'aria-label': t('主导航') },
+      h('nav', { class: 'nav', 'aria-label': t('主导航'), 'data-scroll-key': 'nav' },
         brandLogo('brand-nav'),
-        h('div', { class: 'nav-links' }, PAGES.map(([id, label]) =>
-          h('a', { class: 'nav-link', href: `#/${id}`, 'aria-current': state.route === id ? 'page' : null }, icon(id, 20), h('span', {}, label)))),
-        h('div', { class: 'nav-foot' },
-          h('div', { class: 'nav-status' },
-            h('div', { class: 'nav-status-line' }, h('span', { class: 'dot big ok', 'aria-hidden': 'true' }), t('服务运行中')),
-            h('span', { class: 'nav-status-sub' }, location.host),
-            state.update ? h('span', { class: 'nav-status-sub' }, state.update.available && !state.update.bad.includes(state.update.latest.version)
-              ? h('a', { class: 'nav-update', href: '#/overview' }, t('{0} → 有新版 {1}', state.update.version, state.update.latest.version))
-              : t('版本 {0}', state.update.version)) : null),
-          languageButton(),
-          h('button', { class: 'btn quiet', type: 'button', onclick: () => { state.pwDialog = { old: '', next: '', again: '' }; render(); } }, t('改密码')),
-          h('button', { class: 'btn quiet', type: 'button', onclick: signOut }, t('退出登录')))),
+        h('div', { class: 'nav-links', 'data-scroll-key': 'nav-links' }, PAGES.map(([id, label]) => link(id, label))),
+        h('div', { class: 'nav-foot' }, link('about', t('关于'), newer ? h('span', { class: 'badge accent nav-badge' }, t('新版')) : null))),
       h('main', { class: 'main' }, h('div', { class: 'column' },
         state.loadError ? h('div', { class: 'error', role: 'alert' }, state.loadError) : null,
         content)));
@@ -634,6 +656,37 @@
       u.supported ? lines : h('p', { class: 'small muted' }, t('这台服务端不是由容器启动的,不能在这里更新。Docker 部署拉一次新镜像后就可以了。')));
   }
 
+  // ---- about: the version, the language, the password ----------------------
+
+  const PROJECT_PAGE = 'https://github.com/strmforge/time-library';
+
+  function viewAbout() {
+    const languages = [['zh', '中文', 'zh-CN'], ['en', 'English', 'en']];
+    const fact = (label, ...value) => h('div', { class: 'fact' }, h('dt', {}, label), h('dd', {}, ...value));
+    return [
+      pageHead(t('关于'), t('版本与更新、界面语言和管理密码。')),
+      viewUpdate() || h('section', { class: 'card' }, h('p', { class: 'muted' }, t('正在读取…'))),
+      h('section', { class: 'card', 'aria-labelledby': 'about-language' },
+        h('div', { class: 'stack' },
+          h('h2', { id: 'about-language' }, t('界面语言')),
+          h('p', { class: 'small muted' }, t('只改这个浏览器里后台的显示语言。'))),
+        h('div', { class: 'seg', role: 'group', 'aria-labelledby': 'about-language' }, languages.map(([code, name, tag]) =>
+          h('button', { type: 'button', lang: tag, 'data-key': `lang-${code}`, 'aria-pressed': LANG === code ? 'true' : 'false', onclick: () => { if (LANG !== code) switchLanguage(); } }, name)))),
+      h('section', { class: 'card', 'aria-labelledby': 'about-password' },
+        h('div', { class: 'stack' },
+          h('h2', { id: 'about-password' }, t('管理密码')),
+          h('p', { class: 'small muted' }, t('登录后 30 天内这个浏览器不用再输。'))),
+        h('div', { class: 'row' },
+          h('button', { class: 'btn', type: 'button', 'data-key': 'password', onclick: () => { state.pwDialog = { old: '', next: '', again: '' }; render(); } }, t('改密码')),
+          h('button', { class: 'btn quiet danger', type: 'button', 'data-key': 'sign-out', onclick: signOut }, t('退出登录')))),
+      h('section', { class: 'card', 'aria-labelledby': 'about-server' },
+        h('h2', { id: 'about-server' }, t('这台服务端')),
+        h('dl', { class: 'facts' },
+          fact(t('地址'), h('code', { class: 'inline' }, location.origin)),
+          fact(t('项目主页'), h('a', { href: PROJECT_PAGE, target: '_blank', rel: 'noopener noreferrer' }, PROJECT_PAGE.replace(/^https:\/\//, ''))))),
+    ];
+  }
+
   // ---- overview -----------------------------------------------------------
 
   function viewOverview() {
@@ -648,7 +701,7 @@
 
     return [
       pageHead(t('总览'), today),
-      viewUpdate(),
+      viewNight(),
       h('div', { class: 'grid' },
         h('section', { class: 'card' },
           h('h2', { class: 'stat-label' }, t('服务')),
@@ -676,6 +729,58 @@
           h('span', { class: 'small muted' }, t('这块硬盘已用 {0}%(含其他文件)。忆凡尘只保存去掉运行过程后的对话,不保存原始会话文件。', usedShare)))),
       h('div', { class: 'grid wide' }, viewCheckup(), viewCompare()),
     ];
+  }
+
+  // ---- last night: what the nightly work left behind ---------------------------
+
+  const NIGHT_SHELVES = [['preferences', t('偏好与纠正')], ['decisions', t('决定与教训')], ['facts', t('事实')], ['experience', t('经验')]];
+
+  function nightJob(job, label) {
+    if (job.status === 'stopped') {
+      return ['warn', t('{0}停下了:{1}。进度没丢,半小时后自动再试。', label, RUN_REASONS[job.error_reason] || t('出错'))];
+    }
+    let text = job.status === 'running'
+      ? t('{0}还在进行:已读 {1} 段对话', label, num(job.segments))
+      : t('{0}:读了 {1} 段对话', label, num(job.segments));
+    if (job.set_aside) text += t(' · {0} 段试了三次不行,先放过了(原话仍能搜到)', num(job.set_aside));
+    if (job.status === 'done' && job.skipped) return ['warn', text + t(' · {0} 段没整理好,半小时后自动再试', num(job.skipped))];
+    return ['ok', text];
+  }
+
+  function viewNight() {
+    const n = state.overview.night;
+    if (!n) return null;
+    const start = new Date(n.start * 1000);
+    const when = t('{0} {1} 起', start.toLocaleDateString(LOCALE, { month: 'long', day: 'numeric' }),
+      start.toLocaleTimeString(LOCALE, { hour: '2-digit', minute: '2-digit' })) + (n.over ? '' : t('(还在进行)'));
+    const lines = [];
+    if (n.jobs.daily) lines.push(nightJob(n.jobs.daily, t('整理新对话')));
+    if (n.jobs.import) lines.push(nightJob(n.jobs.import, t('整理历史')));
+    if (n.new || n.merged) {
+      const parts = NIGHT_SHELVES.filter(([id]) => n.shelves[id]).map(([id, label]) => `${label} ${num(n.shelves[id])}`).join(' · ');
+      lines.push(['ok', t('新增 {0} 条记忆', num(n.new)) + (parts ? `:${parts}` : '') + (n.merged ? t(' · 另有 {0} 条和已有的重复,已合并', num(n.merged)) : '')]);
+    }
+    if (n.tidy) {
+      lines.push(n.tidy.error ? ['warn', t('整理记忆出错:{0}', tx(n.tidy.error))]
+        : n.tidy.replaced || n.tidy.folded || n.tidy.experiences
+          ? ['ok', t('整理记忆:{0} 条被新说法取代,合并 {1} 条,新归纳 {2} 条经验', num(n.tidy.replaced), num(n.tidy.folded), num(n.tidy.experiences))]
+          : ['ok', t('整理记忆:没有要更正或合并的')]);
+    }
+    if (n.checkup) lines.push(n.checkup.issues ? [n.checkup.worst === 'bad' ? 'bad' : 'warn', t('体检:{0} 项要看(见下方「体检」)', n.checkup.issues)] : ['ok', t('体检:全部正常')]);
+    if (!lines.length) lines.push(['ok', t('昨夜没有要整理的新对话。')]);
+    const r = n.returns || {};
+    const returned = ['useful', 'useless', 'misleading'].filter((key) => r[key]).map((key) => `${OUTCOME[key][0]} ${num(r[key])}`).join(' · ');
+    lines.push([r.misleading ? 'warn' : 'ok', n.lent.asks
+      ? t('过去一天 agent 查了 {0} 次记忆', num(n.lent.asks)) + (returned ? t(',还书评价:{0}', returned) : '')
+      : t('过去一天 agent 没查过记忆')]);
+    return h('section', { class: 'card', 'aria-labelledby': 'night-title' },
+      h('div', { class: 'stack' }, h('h2', { id: 'night-title' }, t('昨夜整理')), h('span', { class: 'small muted' }, when)),
+      h('ul', { class: 'list checks' }, lines.map(([mark, text]) => h('li', {},
+        h('span', { 'aria-hidden': 'true' }, MARK[mark] || ''), h('span', { class: 'grow small' }, text)))),
+      n.examples.length ? h('div', { class: 'stack' },
+        h('span', { class: 'tiny muted' }, t('新记忆举例')),
+        n.examples.map((item) => h('button', { class: 'link small night-example', type: 'button', 'data-key': `night-${item.id}`, onclick: () => openMemory(item.id) },
+          `#${item.id} ` + (item.title ? `${item.title}:${item.statement}` : item.statement)))) : null);
   }
 
   // ---- proof: the nightly checkup, and memory switched on and off --------------
@@ -845,7 +950,10 @@
           device.os ? h('span', { class: 'small muted' }, device.os) : null,
           device.online
             ? h('span', { class: 'badge ok' }, h('span', { class: 'dot ok', 'aria-hidden': 'true' }), t('客户端在线'))
-            : h('span', { class: 'badge mute' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), t('客户端离线 · {0}', relTime(device.last_seen_at)))),
+            : h('span', { class: 'badge mute' }, h('span', { class: 'dot', 'aria-hidden': 'true' }), t('客户端离线 · {0}', relTime(device.last_seen_at))),
+          device.paused_at && device.online
+            ? h('span', { class: 'badge warn', title: t('在那台电脑的图标菜单里(或 tl.py resume)继续采集;暂停期间 agent 查记忆照常。') }, t('已暂停采集 · {0}', relTime(device.paused_at)))
+            : null),
         h('div', { class: 'row' },
           h('button', { class: 'btn', type: 'button', 'data-key': `more-${device.device_id}`, onclick: () => { state.more = state.more === device.device_id ? null : device.device_id; state.copied = ''; render(); } }, t('再接一个 agent')),
           h('button', {
@@ -1466,7 +1574,7 @@
       last && last.status === 'done' && !d.running ? h('span', { class: 'tiny muted' },
         t('上一次:{0},读了 {1} 段对话,新增 {2} 条记忆', relTime(last.finished_at), num(last.segments), num(last.memories)) +
         (last.rejected ? t(',另有 {0} 条因为引文在原话里找不到而没有收', num(last.rejected)) : '') +
-        (last.skipped ? t(';{0} 个会话模型没按格式回答,留到下次再整理', num(last.skipped)) : '') +
+        (last.skipped ? t(';{0} 个会话模型没按格式回答,半小时后自动再试', num(last.skipped)) : '') +
         (last.merged ? t(';{0} 条和已有记忆重复,并进了原来那条', num(last.merged)) : '') +
         t(' · 用 {0}', last.model)) : null);
   }
@@ -1825,6 +1933,7 @@
         h('button', { type: 'button', 'data-key': `filter-${id || 'all'}`, 'aria-pressed': state.memFilter === id ? 'true' : 'false', onclick: () => { state.memFilter = id; refresh(); } },
           `${label} ${num(count)}`))));
 
+    const narrowed = Boolean(state.memDevice || state.memAgent || state.memRange);
     const list = h('div', { class: 'mem-list' }, memories.length
       ? memories.map((memory) => h('button', {
         class: 'mem-card', type: 'button', 'data-key': `mem-${memory.id}`, 'aria-pressed': memory.id === state.memSelected ? 'true' : 'false',
@@ -1838,7 +1947,7 @@
               ? h('span', { class: 'badge warn' }, t('已失效 · {0} 天后清除', daysLeft(memory)))
               : statusBadge(memory))),
         memory.first_quote ? h('span', { class: 'small muted clamp' }, t('「{0}」', memory.first_quote)) : null,
-        h('span', { class: 'tiny muted' }, t('{0} · {1} · {2}{3} · {4} 段原话', new Date(memory.created_at * 1000).toLocaleDateString(LOCALE), memory.device, memory.agent, memory.surface ? `(${memory.surface})` : '', memory.quotes) +
+        h('span', { class: 'tiny muted' }, t('{0} · {1} · {2}{3} · {4} 段原话', saidDay(memory), memory.device, memory.agent, memory.surface ? `(${memory.surface})` : '', memory.quotes) +
           (memory.project ? t(' · 项目「{0}」', memory.project) : '') +
           (memory.restated ? t(' · 别的对话里又说过 {0} 次', memory.restated) : '') +
           (memory.status === 'folded' ? t(' · 已并进 #{0}', memory.folded_into) : '') +
@@ -1849,7 +1958,46 @@
     const projectChip = state.memProject ? h('div', { class: 'row' },
       h('span', { class: 'badge accent' }, t('只看项目「{0}」', state.memProject)),
       h('button', { class: 'link small', type: 'button', 'data-key': 'mem-project-clear', onclick: () => { state.memProject = ''; refresh(); } }, t('看全部'))) : null;
-    return [head, viewDistillStrip(), viewEvolutionStrip(), viewAsk(), shelfRow, projectChip, tools, h('div', { class: 'mem-layout' }, list, viewMemoryDetail())];
+    return [head, viewDistillStrip(), viewEvolutionStrip(), viewAsk(), shelfRow, projectChip, tools, viewMemoryFilters(narrowed),
+      h('div', { class: 'mem-layout' }, list, viewMemoryDetail())];
+  }
+
+  // The day of the dialogue a memory comes from (when it was organised, for ones without).
+  function saidDay(memory) {
+    const said = memory.said_at ? new Date(memory.said_at) : null;
+    return (said && !Number.isNaN(said.getTime()) ? said : new Date(memory.created_at * 1000)).toLocaleDateString(LOCALE);
+  }
+
+  // Which computer, which agent, and when the dialogue was.
+  function viewMemoryFilters(narrowed) {
+    const sources = state.memories.sources || [];
+    const computer = sources.find((item) => String(item.device_id) === state.memDevice);
+    const agents = computer
+      ? computer.agents.map((agent) => [String(agent.agent_id), `${agent.name} (${num(agent.memories)})`])
+      : sources.flatMap((item) => item.agents.map((agent) => [String(agent.agent_id), `${agent.name} · ${item.name} (${num(agent.memories)})`]));
+    const choose = (key, label, value, options, onchange) => h('select', {
+      class: 'filter-select', 'data-key': key, 'aria-label': label,
+      onchange: (event) => { onchange(event.target.value); refresh(); },
+    }, options.map(([id, text]) => h('option', { value: id, selected: id === value ? true : null }, text)));
+    const date = (key, label, value, onchange) => h('input', {
+      class: 'filter-select', type: 'date', 'data-key': key, 'aria-label': label, value, max: localDay(Date.now()),
+      onchange: (event) => { onchange(event.target.value); refresh(); },
+    });
+    return h('div', { class: 'row filters', role: 'group', 'aria-label': t('按电脑、agent 和时间筛选') },
+      choose('mem-device', t('电脑'), state.memDevice, [['', t('全部电脑')], ...sources.map((item) => [String(item.device_id), `${item.name} (${num(item.memories)})`])],
+        (value) => { state.memDevice = value; state.memAgent = ''; }),
+      choose('mem-agent', t('agent'), state.memAgent, [['', t('全部 agent')], ...agents], (value) => { state.memAgent = value; }),
+      choose('mem-range', t('对话时间'), state.memRange,
+        [['', t('对话时间:不限')], ['7', t('最近 7 天')], ['30', t('最近 30 天')], ['90', t('最近 90 天')], ['custom', t('自定义…')]],
+        (value) => { state.memRange = value; }),
+      state.memRange === 'custom' ? [
+        date('mem-since', t('从哪天'), state.memSince, (value) => { state.memSince = value; }),
+        h('span', { class: 'small muted' }, t('到')),
+        date('mem-until', t('到哪天'), state.memUntil, (value) => { state.memUntil = value; })] : null,
+      narrowed ? h('button', {
+        class: 'link small', type: 'button', 'data-key': 'mem-filters-clear',
+        onclick: () => { state.memDevice = ''; state.memAgent = ''; state.memRange = ''; state.memSince = ''; state.memUntil = ''; refresh(); },
+      }, t('清除筛选')) : null);
   }
 
   // ---- projects: what each project holds, and its whiteboard -----------------
@@ -2214,6 +2362,7 @@
       const note = !held.model ? t('先给「历史导入」选一个模型。')
           : last && last.status === 'stopped' ? t('上一轮停下了:{0}。进度没丢,每 30 分钟自动再试一次。', RUN_REASONS[last.error_reason] || t('出错'))
             : last && ['yielded', 'interrupted'].includes(last.status) ? t('会自动接着整理。')
+            : last && last.status === 'done' && last.skipped && held.chars ? t('上一轮有 {0} 段对话模型没整理好(它把对话里的要求当成了给自己的),半小时后自动再试;同一段三次都不行就先放过它,后面的接着整理。', num(last.skipped))
               : resumed ? t('上次你暂停了。继续会从断点接着整理,做过的不会重做。')
               : t('开始后可以随时暂停,进度不会丢;同一段不会整理两次。');
       control = h('div', { class: 'card-head' },
@@ -2236,7 +2385,9 @@
           h('span', { class: 'when' }, relTime(run.started_at)),
           h('span', { class: 'grow' }, t('读了 {0} 段({1} 字),新增 {2} 条记忆', num(run.segments), num(run.chars), num(run.memories)) +
             (run.input_tokens || run.output_tokens ? t(' · 用了 {0} token', tokensText(run.input_tokens + run.output_tokens)) : '') +
-            (run.status === 'stopped' && run.error_reason ? ` · ${RUN_REASONS[run.error_reason] || run.error_reason}` : '')),
+            (run.status === 'stopped' && run.error_reason ? ` · ${RUN_REASONS[run.error_reason] || run.error_reason}` : '') +
+            (run.skipped ? t(' · {0} 段没整理好,会再试', num(run.skipped)) : '') +
+            (run.set_aside ? t(' · {0} 段试了三次不行,先放过了(原话仍能搜到)', num(run.set_aside)) : '')),
           h('span', { class: `badge ${tone}` }, label));
       }))) : null;
 
@@ -2358,6 +2509,7 @@
       else if (state.route === 'models') content = viewModels();
       else if (state.route === 'memory') content = viewMemory();
       else if (state.route === 'projects') content = viewProjects();
+      else if (state.route === 'about') content = viewAbout();
       else content = viewImport();
       view = viewShell(content);
     }
@@ -2365,11 +2517,11 @@
     root.replaceChildren(view, dialog);
     if (samePage) {
       root.querySelectorAll('details[data-key]').forEach((element) => { if (opened.has(element.getAttribute('data-key'))) element.open = true; });
-      scrolled.forEach(([key, top]) => {
-        const element = root.querySelector(`[data-scroll-key="${CSS.escape(key)}"]`);
-        if (element) element.scrollTop = top;
-      });
     }
+    scrolled.forEach(([key, top]) => {
+      const element = samePage || key.startsWith('nav') ? root.querySelector(`[data-scroll-key="${CSS.escape(key)}"]`) : null;
+      if (element) element.scrollTop = top;
+    });
     if (state.confirm && !hadDialog) {
       const cancel = document.getElementById('confirm-cancel');
       if (cancel) cancel.focus();
@@ -2394,7 +2546,7 @@
 
   function readRoute() {
     const id = location.hash.replace(/^#\/?/, '');
-    state.route = PAGES.some(([page]) => page === id) ? id : 'overview';
+    state.route = id === 'about' || PAGES.some(([page]) => page === id) ? id : 'overview';
   }
 
   window.addEventListener('hashchange', () => { readRoute(); render(); refresh(); });

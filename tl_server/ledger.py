@@ -54,6 +54,8 @@ CREATE TABLE IF NOT EXISTS calls (
   ms INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_calls_at ON calls(at);
+-- The requests under way, found without reading past every body.
+CREATE INDEX IF NOT EXISTS idx_calls_open ON calls(status) WHERE status = 'sent';
 """
 
 

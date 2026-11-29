@@ -45,6 +45,7 @@ PREFLIGHT_MIN_QUERY_CHARS = 6
 # At 3.5: 6 of 10 answered, none wrong; 1 of 12 real prompts drew noise.
 PREFLIGHT_MIN_RARE_WORDS = 3.5
 PREFLIGHT_MIN_SHARED = 2
+WARM_WAIT, WARM_WAIT_PREFLIGHT = 5.0, 1.5  # seconds a request waits for the index of a server that just started
 PREFLIGHT_LIMIT = 3
 # With recall by meaning, preflight hands over only memories the reranker scores
 # at least this high. Measured on the server's 50 test questions and 20 everyday
@@ -177,6 +178,7 @@ class Recall:
         self._rebuilding = False
         self._build_lock = threading.Lock()
         self._built_at = 0.0
+        self._warmed: threading.Event | None = None  # set once the index built at startup is there
         # Each memory's words, kept between builds: a rebuild only reads and splits
         # the memories that are new or whose evidence changed.
         self._words: dict[int, tuple[int, Counter]] = {}
@@ -270,7 +272,7 @@ class Recall:
         with self._build_lock:
             if self._index is not None and self._signature == signature:
                 return self._index  # built meanwhile by another caller
-            with self._store.reading() as db:
+            with self._store.reader() as db:
                 active = db.execute(
                     """
                     SELECT m.id, COALESCE((SELECT MAX(e.id) FROM memory_evidence e WHERE e.memory_id = m.id), 0) AS mark
@@ -339,7 +341,25 @@ class Recall:
 
     def warm(self) -> None:
         """Build the index once at startup, so the first recall does not wait for it."""
-        threading.Thread(target=lambda: self._build(self._signature_now()), daemon=True, name="recall-warm").start()
+
+        warmed = self._warmed = threading.Event()
+
+        def build() -> None:
+            try:
+                self._store.read_ahead()
+                self._build(self._signature_now())
+            finally:
+                warmed.set()
+
+        threading.Thread(target=build, daemon=True, name="recall-warm").start()
+
+    def wait_warm(self, seconds: float) -> None:
+        if self._warmed is not None:
+            self._warmed.wait(seconds)
+
+    def _warming(self, wait: float) -> bool:
+        """Whether the server has only just started and is still reading the memories in (after `wait` seconds at most)."""
+        return self._index is None and self._warmed is not None and not self._warmed.wait(wait)
 
     def recall(self, query: Any, *, limit: Any = 5, mode: str = "search", device_id: int | None = None, agent: Any = None,
                lend: bool = True, by_meaning: bool = True, folder: Any = "", only: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -359,6 +379,12 @@ class Recall:
                 if lend:
                     self.note_use(device_id, agent, mode, False)
                 return {"memories": [], "mode": mode}
+        if self._warming(WARM_WAIT_PREFLIGHT if mode == "preflight" else WARM_WAIT):
+            if mode == "preflight":  # nobody's prompt waits for it
+                if lend:
+                    self.note_use(device_id, agent, mode, False)
+                return {"memories": [], "mode": mode}
+            raise ApiError(503, "warming_up", "服务端刚启动,正在把记忆读进内存,过一两分钟再问。")
         index = self._current_index()
         allowed = self._allowed(only) if mode == "search" else None
         ranked = index.score(tokens(query))
